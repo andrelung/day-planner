@@ -2390,7 +2390,15 @@ class PlannerStore {
     return this.tasks.filter((t) => t.dueOn === this.calendarViewDate && !t.dueAt);
   }
   openCalendarView() {
-    this.calendarViewDate = this.activeDate || this.todayDateStr;
+    // Follows the day being triaged, but never opens in the past: while
+    // working through overdue tasks the active day is some date already
+    // gone, and a calendar of a day you can no longer plan into is no use —
+    // today is where that work has to land. A task due later still opens on
+    // its own day, since only past dates are clamped. Stepping back with the
+    // view's own arrows stays available; this is only where it starts.
+    const today = this.todayDateStr;
+    const from = this.activeDate || today;
+    this.calendarViewDate = from < today ? today : from;
     this.screen = 'calendarView';
     void this.loadCalendarViewEvents();
   }
