@@ -2002,8 +2002,13 @@ class PlannerStore {
     const busyTasks = this.tasks
       .filter((t) => t.id !== excludeId && t.dueAt)
       .filter((t) => {
-        const due = new Date(t.dueAt!);
-        return due >= dayStart && due < dayEnd;
+        // Overlap, not "is the deadline itself on this day": a due time is
+        // a deadline and the work sits in the `hours` before it (see
+        // dueIsoForStart), so a task due just after midnight genuinely
+        // occupies the tail of the day being planned. The server applies
+        // the same [due − hours, due] range to what's sent here.
+        const dueMs = new Date(t.dueAt!).getTime();
+        return dueMs > dayStart.getTime() && dueMs - t.hours * 3_600_000 < dayEnd.getTime();
       })
       .map((t) => ({ dueAt: t.dueAt, hours: t.hours }));
     return `date=${date}&hours=${hours}&busyTasks=${encodeURIComponent(JSON.stringify(busyTasks))}`;
@@ -2231,6 +2236,17 @@ class PlannerStore {
     if (date === addDaysToDateStr(this.todayDateStr, 1)) return 'Tomorrow';
     const [, m, d] = date.split('-').map(Number);
     return `${weekdayNameOfDateStr(date, 'short')}, ${d}.${m}.`;
+  }
+  /// The day's tasks that have no time yet: a due *date* on this day, but
+  /// no due_at. They're the ones the calendar itself can't show — a block
+  /// needs a time to sit at, which is why DayCalendar's otherTasks requires
+  /// dueAt — and equally the ones most obviously still needing one, so
+  /// CalendarView lists them under the day to be dragged onto it (see
+  /// planUntimedTaskAt). A task linked to one of the day's Outlook events
+  /// is never in here: linking adopts the event's own time, so it has a
+  /// dueAt by definition.
+  get calendarViewUntimedTasks(): Task[] {
+    return this.tasks.filter((t) => t.dueOn === this.calendarViewDate && !t.dueAt);
   }
   openCalendarView() {
     this.calendarViewDate = this.activeDate || this.todayDateStr;
@@ -2639,6 +2655,18 @@ class PlannerStore {
   private toIsoDateTime(date: string, hhmm: string): string {
     return new Date(`${date}T${hhmm}:00`).toISOString();
   }
+  /// The due-at instant to write for work that *starts* at `hhmm` on
+  /// `date`. A due time is a deadline, so a task occupies the `hours`
+  /// before it, not after — that's how DayCalendar draws its blocks, how
+  /// findConflicts and the server's free-slots busy ranges treat them, and
+  /// what linking a task to a calendar event has always written (the
+  /// event's *end* — see linkEventToTaskAfterConflictCheck's info.end).
+  /// Every placement in this app picks a start (a free slot's start, a
+  /// tapped or dragged position on the day calendar), so this is the one
+  /// place that turns one into the deadline actually stored in Asana.
+  private dueIsoForStart(date: string, hhmm: string, hours: number): string {
+    return new Date(new Date(this.toIsoDateTime(date, hhmm)).getTime() + hours * 3_600_000).toISOString();
+  }
   private slotStart(slot: string): string {
     return slotStartTime(slot);
   }
@@ -2658,14 +2686,21 @@ class PlannerStore {
   /// placement can land anywhere via drag or the auto-seeded suggestion,
   /// a task sitting in the *middle* of the requested range (not exactly at
   /// its start) needs to be caught too, or it silently gets talked over.
-  private findConflicts(dueAtIso: string, hours: number, excludeTaskId: string): ConflictItem[] {
-    const start = new Date(dueAtIso).getTime();
+  ///
+  /// Takes the *start* of the proposed range, not its due-at — every caller
+  /// is placing work at a time it should begin, and the deadline that gets
+  /// written is that plus the task's own hours (see dueIsoForStart).
+  private findConflicts(startIso: string, hours: number, excludeTaskId: string): ConflictItem[] {
+    const start = new Date(startIso).getTime();
     const end = start + hours * 3_600_000;
     return this.tasks
       .filter((t) => t.id !== excludeTaskId && t.dueAt)
       .filter((t) => {
-        const tStart = new Date(t.dueAt!).getTime();
-        const tEnd = tStart + t.hours * 3_600_000;
+        // A due time is a deadline: the task occupies the `hours` *before*
+        // it (dueIsoForStart), so that — not [dueAt, dueAt+hours) — is the
+        // range another placement can actually collide with.
+        const tEnd = new Date(t.dueAt!).getTime();
+        const tStart = tEnd - t.hours * 3_600_000;
         return start < tEnd && tStart < end;
       })
       .map((t) => ({ name: t.name, hours: t.hours }));
@@ -2836,10 +2871,12 @@ class PlannerStore {
   /// disturbing the current planning flow (no screen change). Overlaps are
   /// allowed — the calendar renders them side-by-side rather than blocking
   /// the move, so this never needs to consult findConflicts.
+  /// `hhmm` is where the block's *top* was dropped, i.e. when the work now
+  /// starts — the deadline written is that plus its hours (dueIsoForStart).
   moveOtherTask(taskId: string, date: string, hhmm: string): boolean {
     const task = this.tasks.find((t) => t.id === taskId);
     if (!task) return false;
-    const dueAtIso = this.toIsoDateTime(date, hhmm);
+    const dueAtIso = this.dueIsoForStart(date, hhmm, task.hours);
     const previousDueOn = task.dueOn;
     const previousDueAt = task.dueAt;
     this.setTaskDueDateLocally(taskId, dueAtIso);
@@ -2847,6 +2884,44 @@ class PlannerStore {
     this.showToast(`Moved to ${hhmm} · syncing to Asana`, {
       label: 'Undo',
       onClick: () => this.restoreTaskDueFieldsLocally(taskId, previousDueOn, previousDueAt),
+    });
+    return true;
+  }
+  /// Giving one of the day's untimed tasks a time by dropping it on the
+  /// calendar (see CalendarView's tray and calendarViewUntimedTasks) — the
+  /// counterpart of moveOtherTask, which only ever moves a task that
+  /// already has one. Same deliberate lack of a conflict check: the
+  /// calendar draws overlaps side by side rather than refusing them, and
+  /// the drop lands exactly where the user aimed it.
+  ///
+  /// Undo goes through restoreTaskDueFieldsLocally with the task's previous
+  /// fields rather than just clearing dueAt: "due this day, no time" is
+  /// dueOn set with dueAt null, which a plain clear can't express (see that
+  /// method) — and getting that pair back is exactly what returns the task
+  /// to the tray it was dragged out of.
+  planUntimedTaskAt(taskId: string, date: string, hhmm: string): boolean {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) return false;
+    const previousDueOn = task.dueOn;
+    const previousDueAt = task.dueAt;
+    const dueAtIso = this.dueIsoForStart(date, hhmm, task.hours);
+    const dayKey = this.workloadDays.find((d) => d.date === date)?.key ?? null;
+    trackEvent('Task', 'Planned', dayKey ?? 'calendarDrag');
+    this.setTaskDueDateLocally(taskId, dueAtIso);
+    this.enqueueDueWrite(taskId, dueAtIso);
+    // A task with a due date but no due *time* counts as zero planned hours
+    // (buildWorkloadItems server-side skips anything without a dueAt — it
+    // has no place on the day's timeline to occupy), so giving it one
+    // genuinely adds its hours to that day. Only for a day that has a
+    // workload bucket at all: the calendar view browses arbitrary dates,
+    // including ones past the last bucket.
+    if (dayKey && !previousDueAt) this.bumpWorkloadLocally(dayKey, task.hours);
+    this.showToast(`Planned "${task.name}" at ${hhmm} · syncing to Asana`, {
+      label: 'Undo',
+      onClick: () => {
+        this.restoreTaskDueFieldsLocally(taskId, previousDueOn, previousDueAt);
+        if (dayKey && !previousDueAt) this.bumpWorkloadLocally(dayKey, -task.hours);
+      },
     });
     return true;
   }
@@ -2872,14 +2947,15 @@ class PlannerStore {
     if (!date) return;
     const task = this.planFlowTaskForCommit('tryPlanTodaySlot');
     if (!task) return;
-    const dueAtIso = this.toIsoDateTime(date, this.slotStart(slot));
-    const conflicts = this.findConflicts(dueAtIso, task.hours, task.id);
+    const startIso = this.toIsoDateTime(date, this.slotStart(slot));
+    const conflicts = this.findConflicts(startIso, task.hours, task.id);
     if (conflicts.length && this.confirmDoubleBooking) {
       this.conflictItems = conflicts;
       this.pendingSlotPlan = { kind: 'today', slot, taskId: task.id };
       this.screen = 'slotConflict';
       return;
     }
+    const dueAtIso = this.dueIsoForStart(date, this.slotStart(slot), task.hours);
     this.commitPlanLocally(task, dueAtIso, `Planned "${task.name}" today at ${slot} · syncing to Asana`, 'today');
   }
 
@@ -2951,14 +3027,15 @@ class PlannerStore {
     if (!dayKey || !date) return;
     const task = this.planFlowTaskForCommit('tryPlanLaterSlot');
     if (!task) return;
-    const dueAtIso = this.toIsoDateTime(date, this.slotStart(slot));
-    const conflicts = this.findConflicts(dueAtIso, task.hours, task.id);
+    const startIso = this.toIsoDateTime(date, this.slotStart(slot));
+    const conflicts = this.findConflicts(startIso, task.hours, task.id);
     if (conflicts.length && this.confirmDoubleBooking) {
       this.conflictItems = conflicts;
       this.pendingSlotPlan = { kind: 'later', dayKey, slot, taskId: task.id };
       this.screen = 'slotConflict';
       return;
     }
+    const dueAtIso = this.dueIsoForStart(date, this.slotStart(slot), task.hours);
     this.commitPlanLocally(task, dueAtIso, `Planned "${task.name}" for ${this.chosenDayLabel} at ${slot} · syncing to Asana`, dayKey);
   }
 
@@ -3016,7 +3093,7 @@ class PlannerStore {
       this.closeFlow(); // same reasoning as the guards above
       return;
     }
-    const dueAtIso = this.toIsoDateTime(date, this.slotStart(p.slot));
+    const dueAtIso = this.dueIsoForStart(date, this.slotStart(p.slot), task.hours);
     const label = p.kind === 'today' ? 'today' : this.chosenDayLabel;
     this.commitPlanLocally(task, dueAtIso, `Planned "${task.name}" for ${label} at ${p.slot} · syncing to Asana (double-booked)`, dayKey);
   }
@@ -3289,9 +3366,9 @@ class PlannerStore {
       return;
     }
 
-    const dueAtIso = this.toIsoDateTime(date, this.slotStart(slot));
+    const dueAtIso = this.dueIsoForStart(date, this.slotStart(slot), dur);
     if (!force) {
-      const conflicts = this.findConflicts(dueAtIso, dur, created.gid);
+      const conflicts = this.findConflicts(this.toIsoDateTime(date, this.slotStart(slot)), dur, created.gid);
       if (conflicts.length && this.confirmDoubleBooking) {
         this.conflictItems = conflicts;
         this.pendingSlotPlan = { kind: 'break', slot };

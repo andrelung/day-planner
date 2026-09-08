@@ -50,6 +50,13 @@
     /// just while the touch started on a block (see its own comment on why
     /// that alone wasn't enough).
     ondragstatechange?: (dragging: boolean) => void;
+    /// A task being dragged in from the unplanned-tasks tray below the
+    /// calendar (see CalendarView) — the pointer's current viewport Y plus
+    /// what's on the end of it, or null when no such drag is running.
+    /// Drawn as a ghost block at the time it would land on, so the drop is
+    /// aimed at something visible instead of guessed at. The drop itself
+    /// is the caller's to commit; timeAtClientY below is what it asks.
+    externalDrag?: { clientY: number; name: string; hours: number } | null;
   }
   let {
     date,
@@ -61,6 +68,7 @@
     fullDay = false,
     completedTasks = [],
     ondragstatechange,
+    externalDrag = null,
   }: Props = $props();
 
   const PX_PER_MIN = 1.4;
@@ -78,9 +86,15 @@
     const [h, m] = hhmm.split(':').map(Number);
     return h * 60 + m;
   }
+  /// Wrapped to a real clock time, the way hourMarks wraps its own labels:
+  /// minutes-of-day here can fall outside 0–1440 in both directions — a
+  /// task whose work reaches back past midnight (taskStartMinutes) goes
+  /// negative, and one running past it (fullDay's overflow rows) goes over
+  /// — and neither "-01:-30" nor "25:00" is a time anyone can read.
   function toHHMM(mins: number): string {
-    const h = Math.floor(mins / 60);
-    const m = mins % 60;
+    const wrapped = ((Math.round(mins) % 1440) + 1440) % 1440;
+    const h = Math.floor(wrapped / 60);
+    const m = wrapped % 60;
     return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
   }
 
@@ -120,6 +134,16 @@
   function isoDurationMinutes(startIso: string, endIso: string): number {
     return (new Date(endIso).getTime() - new Date(startIso).getTime()) / 60_000;
   }
+  /// Where a task's block *begins* on the track. A due time is a deadline,
+  /// not a start time — the work occupies the `hours` before it (see the
+  /// store's dueIsoForStart, which is what every placement in this app
+  /// writes, and what linking a task to a calendar event has always
+  /// written: the event's end). So a 5h task due at 19:00 runs 14:00–19:00.
+  /// Can go negative for a task whose work reaches back into the previous
+  /// day; every caller clamps the resulting top to the track (Math.max(0)).
+  function taskStartMinutes(t: Task): number {
+    return isoStartMinutes(t.dueAt!) - t.hours * 60;
+  }
 
   /// The visible range is the preferred working hours plus 2h of slack on
   /// each side, expanded further still if an already-placed task or
@@ -130,15 +154,17 @@
   const startMin = $derived.by(() => {
     if (fullDay) return 0;
     const base = toMinutes(planner.prefStartTime) - 120;
-    const earliestTask = otherTasks.reduce((min, t) => Math.min(min, isoStartMinutes(t.dueAt!)), base);
-    const earliestCompleted = completedWithTime.reduce((min, t) => Math.min(min, isoStartMinutes(t.dueAt!)), earliestTask);
+    const earliestTask = otherTasks.reduce((min, t) => Math.min(min, taskStartMinutes(t)), base);
+    const earliestCompleted = completedWithTime.reduce((min, t) => Math.min(min, taskStartMinutes(t)), earliestTask);
     const earliest = outlookEvents.reduce((min, e) => Math.min(min, isoStartMinutes(e.start)), earliestCompleted);
     return Math.max(0, Math.floor(earliest / 60) * 60);
   });
   const endMin = $derived.by(() => {
     const base = fullDay ? 24 * 60 : toMinutes(planner.prefEndTime) + 120;
-    const latestTask = otherTasks.reduce((max, t) => Math.max(max, isoStartMinutes(t.dueAt!) + t.hours * 60), base);
-    const latestCompleted = completedWithTime.reduce((max, t) => Math.max(max, isoStartMinutes(t.dueAt!) + t.hours * 60), latestTask);
+    // A task's block ends at its due time, not `hours` past it — that's
+    // the deadline itself (see taskStartMinutes).
+    const latestTask = otherTasks.reduce((max, t) => Math.max(max, isoStartMinutes(t.dueAt!)), base);
+    const latestCompleted = completedWithTime.reduce((max, t) => Math.max(max, isoStartMinutes(t.dueAt!)), latestTask);
     const latest = outlookEvents.reduce((max, e) => Math.max(max, isoStartMinutes(e.start) + isoDurationMinutes(e.start, e.end)), latestCompleted);
     const rounded = Math.ceil(latest / 60) * 60;
     // fullDay deliberately doesn't cap at 24:00 the way the bounded
@@ -238,7 +264,7 @@
     otherTasks.map((t) => ({
       kind: 'task' as const,
       task: t,
-      top: Math.max(0, (isoStartMinutes(t.dueAt!) - startMin) * PX_PER_MIN),
+      top: Math.max(0, (taskStartMinutes(t) - startMin) * PX_PER_MIN),
       height: Math.max(MIN_BLOCK_HEIGHT, t.hours * 60 * PX_PER_MIN),
       overlapHeight: Math.max(1, t.hours * 60 * PX_PER_MIN),
     })),
@@ -256,7 +282,7 @@
     completedWithTime.map((t) => ({
       kind: 'completed' as const,
       task: t,
-      top: Math.max(0, (isoStartMinutes(t.dueAt!) - startMin) * PX_PER_MIN),
+      top: Math.max(0, (taskStartMinutes(t) - startMin) * PX_PER_MIN),
       height: Math.max(MIN_BLOCK_HEIGHT, t.hours * 60 * PX_PER_MIN),
       overlapHeight: Math.max(1, t.hours * 60 * PX_PER_MIN),
     })),
@@ -431,10 +457,58 @@
     await planner.moveOtherTask(target.taskId, date, hhmm);
   }
 
-  function onTrackClick(e: MouseEvent, trackEl: HTMLElement) {
+  // --- drop target for the unplanned-tasks tray (see CalendarView) ---
+  let trackEl: HTMLElement | undefined = $state();
+  /// The snapped minute-of-day a viewport Y points at on this day's track,
+  /// or null when it's outside the track entirely (the tray itself, the
+  /// header, the gap past the end of the day). X is deliberately not
+  /// checked: the track spans the full width of the screen, and being
+  /// strict about it would reject a drop a few px into the hour-ruler
+  /// margin that plainly meant the row it was sitting next to.
+  function minuteAtClientY(clientY: number): number | null {
+    if (!trackEl) return null;
+    const rect = trackEl.getBoundingClientRect();
+    if (clientY < rect.top || clientY > rect.bottom) return null;
+    // The track is far taller than the window and only a slice of it is on
+    // screen — the rest keeps running underneath whatever the scroll
+    // container doesn't cover, the unplanned tray included. Without this,
+    // dropping a task back onto the tray (the obvious way to call a drag
+    // off) silently planned it at whichever hour happened to be hiding
+    // behind it.
+    const clip = scrollClipRect();
+    if (clip && (clientY < clip.top || clientY > clip.bottom)) return null;
+    return clampMin(snap(startMin + (clientY - rect.top) / PX_PER_MIN));
+  }
+  /// The visible window onto the track: the nearest scrolling ancestor's
+  /// box. Found by walking up rather than taking it as a prop — which
+  /// element scrolls is a fact about wherever this component was dropped
+  /// in, and each caller nests it differently.
+  function scrollClipRect(): DOMRect | null {
+    let el = trackEl?.parentElement ?? null;
+    while (el) {
+      const overflowY = getComputedStyle(el).overflowY;
+      if (overflowY === 'auto' || overflowY === 'scroll') return el.getBoundingClientRect();
+      el = el.parentElement;
+    }
+    return null;
+  }
+  /// Component export (reached via bind:this) rather than a callback prop:
+  /// the caller only needs this at the single instant it lets go of a
+  /// dragged task, and the track's own geometry is the only thing that can
+  /// answer it.
+  export function timeAtClientY(clientY: number): string | null {
+    const min = minuteAtClientY(clientY);
+    return min === null ? null : toHHMM(min);
+  }
+  const externalDragMin = $derived(externalDrag ? minuteAtClientY(externalDrag.clientY) : null);
+  /// Same MIN_BLOCK_HEIGHT floor as a real task block, so the ghost is a
+  /// preview of the block that's about to exist rather than a sliver.
+  const externalDragHeight = $derived(Math.max(MIN_BLOCK_HEIGHT, (externalDrag?.hours ?? 1) * 60 * PX_PER_MIN));
+
+  function onTrackClick(e: MouseEvent, el: HTMLElement) {
     expandedBlockId = null;
     if (!allowPlacement || dragTarget) return;
-    const y = e.clientY - trackEl.getBoundingClientRect().top;
+    const y = e.clientY - el.getBoundingClientRect().top;
     pendingMin = clampMin(snap(startMin + y / PX_PER_MIN));
   }
   function confirmPending() {
@@ -447,7 +521,7 @@
 </script>
 
 <div class="calendar">
-  <div class="track" style="height:{totalHeight}px;" onclick={(e) => onTrackClick(e, e.currentTarget as HTMLElement)}>
+  <div bind:this={trackEl} class="track" style="height:{totalHeight}px;" onclick={(e) => onTrackClick(e, e.currentTarget as HTMLElement)}>
     {#each hourMarks as m (m.hour)}
       <div class="hour-line" style="top:{m.top}px;">
         <span class="hour-label">{m.label}</span>
@@ -478,7 +552,11 @@
       >
         <div class="task-block__name">{b.task.name}</div>
         <div class="task-block__bottom">
-          <div class="task-block__time">{toHHMM(isoStartMinutes(b.task.dueAt!))}</div>
+          <!-- The whole range, not just the due time: the block is now
+               positioned at the time the work starts (taskStartMinutes),
+               so showing only the deadline read as if the block were in
+               the wrong place. -->
+          <div class="task-block__time">{toHHMM(taskStartMinutes(b.task))}–{toHHMM(isoStartMinutes(b.task.dueAt!))}</div>
           <div class="task-block__actions">
             <button
               class="task-block__icon-btn"
@@ -558,10 +636,19 @@
         </span>
         <div class="completed-block__text">
           <div class="completed-block__name">{c.task.name}</div>
-          <div class="completed-block__time">{toHHMM(isoStartMinutes(c.task.dueAt!))}</div>
+          <div class="completed-block__time">{toHHMM(taskStartMinutes(c.task))}–{toHHMM(isoStartMinutes(c.task.dueAt!))}</div>
         </div>
       </div>
     {/each}
+    {#if externalDrag && externalDragMin !== null}
+      <!-- Preview of the block a tray drop is about to create. Positioned
+           by its *start*, same as every other task block (taskStartMinutes)
+           and same as where the drop itself lands. -->
+      <div class="drop-ghost" style="top:{(externalDragMin - startMin) * PX_PER_MIN}px; height:{externalDragHeight}px;">
+        <div class="drop-ghost__name">{externalDrag.name}</div>
+        <div class="drop-ghost__time">{toHHMM(externalDragMin)}–{toHHMM(externalDragMin + externalDrag.hours * 60)}</div>
+      </div>
+    {/if}
     {#if allowPlacement && pendingMin !== null}
       <div
         class="pending-block"
@@ -605,7 +692,9 @@
     {/if}
   </div>
   <div class="hint">
-    {#if !allowPlacement}
+    {#if externalDrag}
+      {externalDragMin === null ? 'Drag onto the day to pick a time' : `Release to plan at ${toHHMM(externalDragMin)}`}
+    {:else if !allowPlacement}
       Drag a task to move it
     {:else if pendingMin !== null}
       Drag to adjust the time, then confirm
@@ -984,6 +1073,42 @@
     color: var(--color-text-muted);
     text-align: center;
     margin-top: 8px;
+  }
+  /* Same dashed "not committed yet" language as the pending block, minus
+     its buttons — a tray drop commits on release, so there's nothing to
+     tap here. pointer-events:none because the pointer is captured by the
+     tray chip being dragged anyway, and this must never become a hit-test
+     target for it. */
+  .drop-ghost {
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    background: var(--color-bg-page);
+    border: 2px dashed var(--color-brand-primary);
+    border-radius: var(--radius-sm);
+    padding: 6px 8px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    overflow: hidden;
+    pointer-events: none;
+    z-index: 14;
+  }
+  .drop-ghost__name {
+    font-family: var(--font-family-base);
+    font-weight: var(--font-weight-bold);
+    font-size: 12px;
+    color: var(--color-text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .drop-ghost__time {
+    font-family: var(--font-family-base);
+    font-size: 11px;
+    color: var(--color-text-muted);
   }
   .pending-block {
     position: absolute;

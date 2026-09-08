@@ -163,10 +163,15 @@ calendarRouter.get('/free-slots', async (req, res) => {
     try {
       const others = JSON.parse(busyTasks) as { dueAt: string; hours: number }[];
       for (const t of others) {
+        // A due time is a deadline, so a task occupies the `hours` *before*
+        // it (the client writes due dates that way — see dueIsoForStart in
+        // store.svelte.ts — and draws its calendar blocks the same). Kept
+        // as an overlap test against the day rather than "is the deadline
+        // itself on this day": a task due just after midnight genuinely
+        // takes up the tail of the day being planned.
         const due = new Date(t.dueAt);
-        if (due >= day && due < dayEnd) {
-          busy.push({ start: due, end: new Date(due.getTime() + t.hours * 3_600_000) });
-        }
+        const start = new Date(due.getTime() - t.hours * 3_600_000);
+        if (due > day && start < dayEnd) busy.push({ start, end: due });
       }
     } catch {
       // malformed — treat as no other same-day tasks rather than failing
