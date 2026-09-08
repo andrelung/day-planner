@@ -402,6 +402,12 @@
   let dragStartY = 0;
   let dragOrigTop = 0;
   let dragHeight = 0;
+  /// The pointer's last viewport Y, and how far the pane has auto-scrolled
+  /// since this drag began. Both are needed to keep the block under the
+  /// finger while the day moves beneath it: dragTop is measured against the
+  /// track, which is exactly what auto-scrolling shifts.
+  let dragPointerY = 0;
+  let dragScrolled = 0;
 
   /// A task block squeezed into a narrow side-by-side column (see
   /// assignColumns) truncates its own name to an unreadable "Teilnah…" —
@@ -412,6 +418,30 @@
   /// block again, tapping a different one, or tapping open track space all
   /// collapse/replace it (see onTrackClick).
   let expandedBlockId: string | null = $state(null);
+
+  /// On touch, a block is picked up by holding it, not by dragging it
+  /// straight away: blocks cover most of a busy day (this is a calendar —
+  /// that's the point), and while they claimed every touch that started on
+  /// one, the only place left to scroll the day was the thin hour-ruler
+  /// strip down the right. Their touch-action is pan-y for the same
+  /// reason, so a touch that isn't held scrolls the day as if the block
+  /// weren't there. A mouse doesn't scroll by dragging, so it still picks
+  /// blocks up immediately.
+  const TOUCH_HOLD_MS = 250;
+  /// Movement before the hold completes means the finger was on its way
+  /// somewhere — a scroll, not a pick-up.
+  const TOUCH_HOLD_MOVE_PX = 8;
+  interface PendingHold {
+    el: HTMLElement;
+    pointerId: number;
+    target: DragTarget;
+    origTop: number;
+    height: number;
+    x: number;
+    y: number;
+  }
+  let pendingHold: PendingHold | null = null;
+  let holdTimer = 0;
 
   function beginDrag(e: PointerEvent, target: DragTarget, origTop: number, height: number) {
     // A button inside a draggable block is never a drag handle. Without
@@ -425,24 +455,147 @@
     // The task blocks' own icon buttons each stop pointerdown themselves;
     // this guard covers every button in here, including future ones.
     if ((e.target as HTMLElement).closest('button')) return;
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    const el = e.currentTarget as HTMLElement;
+    if (e.pointerType === 'touch') {
+      cancelHold();
+      pendingHold = { el, pointerId: e.pointerId, target, origTop, height, x: e.clientX, y: e.clientY };
+      holdTimer = window.setTimeout(() => {
+        holdTimer = 0;
+        const hold = pendingHold;
+        if (!hold) return;
+        pendingHold = null;
+        // Capture only now: taking it at pointerdown would route the whole
+        // gesture here even when it turns out to be a scroll.
+        hold.el.setPointerCapture(hold.pointerId);
+        startDrag(hold.target, hold.origTop, hold.height, hold.y);
+      }, TOUCH_HOLD_MS);
+      return;
+    }
+    el.setPointerCapture(e.pointerId);
+    startDrag(target, origTop, height, e.clientY);
+  }
+  function startDrag(target: DragTarget, origTop: number, height: number, clientY: number) {
     dragTarget = target;
-    dragStartY = e.clientY;
+    dragStartY = clientY;
+    dragPointerY = clientY;
     dragOrigTop = origTop;
     dragTop = origTop;
     dragHeight = height;
+    dragScrolled = 0;
+    startAutoScroll();
   }
-  function onDragMove(e: PointerEvent) {
-    if (!dragTarget) return;
-    const next = dragOrigTop + (e.clientY - dragStartY);
+  function applyDragPosition() {
+    const next = dragOrigTop + (dragPointerY - dragStartY) + dragScrolled;
     dragTop = Math.max(0, Math.min(next, totalHeight - dragHeight));
   }
+  function cancelHold() {
+    if (holdTimer) clearTimeout(holdTimer);
+    holdTimer = 0;
+    pendingHold = null;
+  }
+  /// Stops the day scrolling out from under a block that has been picked
+  /// up. Needed because the blocks allow panning now (touch-action: pan-y)
+  /// — the hold only fires while the finger is still, so nothing has
+  /// started scrolling yet and this still takes. Registered by hand since
+  /// Svelte's own touchmove is passive, where preventDefault does nothing.
+  function onTrackTouchMove(e: TouchEvent) {
+    if (dragTarget && e.cancelable) e.preventDefault();
+  }
+  $effect(() => {
+    const el = trackEl;
+    if (!el) return;
+    el.addEventListener('touchmove', onTrackTouchMove, { passive: false });
+    return () => el.removeEventListener('touchmove', onTrackTouchMove);
+  });
+  function onDragMove(e: PointerEvent) {
+    if (pendingHold) {
+      if (Math.hypot(e.clientX - pendingHold.x, e.clientY - pendingHold.y) > TOUCH_HOLD_MOVE_PX) cancelHold();
+      return;
+    }
+    if (!dragTarget) return;
+    dragPointerY = e.clientY;
+    applyDragPosition();
+  }
+  // --- scrolling the day while a block is being dragged ---
+  // Drag a block past the top or bottom of the day and it starts scrolling
+  // straight away — no hold, no delay. The block's own box is the trigger,
+  // not where the finger is: the moment part of it slides out of the pane
+  // and behind the screen's border, it's plainly being taken somewhere
+  // that isn't on screen yet, and nothing else the drag could have meant
+  // looks like that. (The tray drag next door keeps its hold gesture — see
+  // edgeAutoScroll.ts. A chip lifted out of the tray is *always* half
+  // behind the pane's bottom edge on the way up, so the same rule there
+  // would drag the day along with every single pick-up.)
+  //
+  // The block stays under the finger while the day moves (applyDragPosition
+  // adds back what was scrolled), so the overlap persists on its own and
+  // scrolling keeps going until the block is pulled back into view — or
+  // until the day runs out, since only the pane's real scroll counts.
+  /// How far the block has to be hidden for the scroll to reach full speed.
+  const AUTO_SCROLL_FULL_SPEED_PX = 60;
+  const AUTO_SCROLL_MAX_PX_PER_FRAME = 14;
+  let autoScrollFrame = 0;
+  function startAutoScroll() {
+    if (!autoScrollFrame) autoScrollFrame = requestAnimationFrame(stepAutoScroll);
+  }
+  /// Pixels to scroll this frame: negative up, positive down, 0 while the
+  /// whole block is inside the pane. Ramped by how much of it is hidden, so
+  /// nudging a block just past the edge creeps rather than bolting.
+  function autoScrollStep(paneRect: DOMRect): number {
+    if (!trackEl) return 0;
+    const blockTop = trackEl.getBoundingClientRect().top + dragTop;
+    const hiddenAbove = paneRect.top - blockTop;
+    const hiddenBelow = blockTop + dragHeight - paneRect.bottom;
+    const speed = (hidden: number) =>
+      Math.max(1, Math.round(AUTO_SCROLL_MAX_PX_PER_FRAME * Math.min(1, hidden / AUTO_SCROLL_FULL_SPEED_PX)));
+    if (hiddenAbove > 0) return -speed(hiddenAbove);
+    if (hiddenBelow > 0) return speed(hiddenBelow);
+    return 0;
+  }
+  function stepAutoScroll() {
+    autoScrollFrame = 0;
+    if (!dragTarget) return;
+    const pane = scrollContainer();
+    if (pane) {
+      const step = autoScrollStep(pane.getBoundingClientRect());
+      if (step !== 0) {
+        // What the pane *actually* scrolled, not what was asked for — it
+        // clamps at either end of the day, and the block would otherwise
+        // creep away from the finger once there was no more day to give.
+        const before = pane.scrollTop;
+        pane.scrollTop += step;
+        dragScrolled += pane.scrollTop - before;
+        applyDragPosition();
+      }
+    }
+    autoScrollFrame = requestAnimationFrame(stepAutoScroll);
+  }
+  function stopAutoScroll() {
+    if (autoScrollFrame) cancelAnimationFrame(autoScrollFrame);
+    autoScrollFrame = 0;
+  }
+  /// The browser taking the gesture for a scroll — the block was never
+  /// picked up, so there's nothing to commit and nothing to expand.
+  function cancelDrag() {
+    cancelHold();
+    dragTarget = null;
+    stopAutoScroll();
+  }
   async function endDrag() {
+    // Released before the hold completed: a tap. Same readable-expand as a
+    // mouse tap that never moved (below).
+    if (pendingHold) {
+      const target = pendingHold.target;
+      cancelHold();
+      if (target.kind === 'other') expandedBlockId = expandedBlockId === target.taskId ? null : target.taskId;
+      return;
+    }
     if (!dragTarget) return;
     const target = dragTarget;
     const draggedFrom = dragOrigTop;
     const finalTop = dragTop;
     dragTarget = null;
+    stopAutoScroll();
     if (target.kind === 'pending') {
       pendingMin = clampMin(snap(startMin + finalTop / PX_PER_MIN));
       return;
@@ -479,18 +632,21 @@
     if (clip && (clientY < clip.top || clientY > clip.bottom)) return null;
     return clampMin(snap(startMin + (clientY - rect.top) / PX_PER_MIN));
   }
-  /// The visible window onto the track: the nearest scrolling ancestor's
-  /// box. Found by walking up rather than taking it as a prop — which
-  /// element scrolls is a fact about wherever this component was dropped
-  /// in, and each caller nests it differently.
-  function scrollClipRect(): DOMRect | null {
+  /// The pane the track scrolls inside: the nearest scrolling ancestor.
+  /// Found by walking up rather than taken as a prop — which element
+  /// scrolls is a fact about wherever this component was dropped in, and
+  /// each caller nests it differently.
+  function scrollContainer(): HTMLElement | null {
     let el = trackEl?.parentElement ?? null;
     while (el) {
       const overflowY = getComputedStyle(el).overflowY;
-      if (overflowY === 'auto' || overflowY === 'scroll') return el.getBoundingClientRect();
+      if (overflowY === 'auto' || overflowY === 'scroll') return el;
       el = el.parentElement;
     }
     return null;
+  }
+  function scrollClipRect(): DOMRect | null {
+    return scrollContainer()?.getBoundingClientRect() ?? null;
   }
   /// Component export (reached via bind:this) rather than a callback prop:
   /// the caller only needs this at the single instant it lets go of a
@@ -547,7 +703,7 @@
         onpointerdown={(e) => beginDrag(e, { kind: 'other', taskId: b.task.id }, b.top, b.height)}
         onpointermove={onDragMove}
         onpointerup={endDrag}
-        onpointercancel={endDrag}
+        onpointercancel={cancelDrag}
         onclick={(e) => e.stopPropagation()}
       >
         <div class="task-block__name">{b.task.name}</div>
@@ -658,7 +814,7 @@
         onpointerdown={(e) => beginDrag(e, { kind: 'pending' }, pendingTop, pendingHeight)}
         onpointermove={onDragMove}
         onpointerup={endDrag}
-        onpointercancel={endDrag}
+        onpointercancel={cancelDrag}
         onclick={(e) => e.stopPropagation()}
       >
         {#if pendingHeight > pendingRealHeight}
@@ -695,11 +851,11 @@
     {#if externalDrag}
       {externalDragMin === null ? 'Drag onto the day to pick a time' : `Release to plan at ${toHHMM(externalDragMin)}`}
     {:else if !allowPlacement}
-      Drag a task to move it
+      Hold a task to move it
     {:else if pendingMin !== null}
       Drag to adjust the time, then confirm
     {:else}
-      Tap an open time to plan here · drag a task to move it
+      Tap an open time to plan here · hold a task to move it
     {/if}
   </div>
 </div>
@@ -847,7 +1003,10 @@
     justify-content: center;
     gap: 2px;
     cursor: grab;
-    touch-action: none;
+    /* pan-y, not none: a touch that just wants to scroll the day must not
+       be swallowed by whichever block it happened to land on — see
+       TOUCH_HOLD_MS for how a block is picked up instead. */
+    touch-action: pan-y;
     overflow: hidden;
   }
   /* The wrap-up buffer after a block — same diagonal-hatch language as the
@@ -943,7 +1102,7 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    touch-action: none;
+    touch-action: pan-y;
   }
   /* Not draggable/clearable — this app doesn't own Outlook events, it's
      just showing why a time might not really be free — but clickable (see
@@ -1123,7 +1282,7 @@
     flex-direction: column;
     gap: 8px;
     cursor: grab;
-    touch-action: none;
+    touch-action: pan-y;
     overflow: hidden;
     /* Comfortably above any stacked task/outlook block's z-index (1 +
        stackDepth, see colStyle usage) or a task mid-drag (5), regardless
