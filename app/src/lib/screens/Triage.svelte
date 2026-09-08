@@ -61,6 +61,12 @@
   // "the" task for this screen when its due date actually matches.
   // Backlog tasks have no due date to match, so they're always shown.
   const taskMatchesActiveDate = $derived(planner.reviewingBacklog || (!!focusRaw && focusRaw.dueOn === planner.activeDate));
+  // Which day the queue would carry on with, for the empty state's own way
+  // back into it (resumeTriage) — null when focus is already on the day
+  // being shown, i.e. whenever there's no dead end to escape from.
+  const resumeDayLabel = $derived(
+    !taskMatchesActiveDate && focusRaw?.dueOn ? planner.dayLabelFor(focusRaw.dueOn) : null,
+  );
   // The full queue, not just what's ahead of focusIndex — this used to be
   // sliced to only the tasks still to come, which meant the list shrank
   // toward nothing the further you swiped and gave no way back to a task
@@ -623,7 +629,14 @@
     <div class="empty-state">
       <Icon name="check-circle" size={32} color="var(--color-feedback-correct)" />
       <div class="empty-state__title">Nothing due {activeDayLabel}</div>
-      <div class="empty-state__sub">Browse other days with the arrows above.</div>
+      <div class="empty-state__sub">
+        {#if resumeDayLabel}Next up is {resumeDayLabel} - or browse other days with the arrows above.{:else}Browse other days with the arrows above.{/if}
+      </div>
+      {#if resumeDayLabel}
+        <div class="empty-state__action">
+          <Button variant="primary" size="md" fullWidth onclick={() => planner.resumeTriage()}>Continue triaging</Button>
+        </div>
+      {/if}
     </div>
   {:else}
     <div class="empty-state">
@@ -1214,6 +1227,12 @@
     font-size: 13px;
     color: var(--color-text-muted);
     margin-top: 4px;
+  }
+  /* Narrower than the card above it — a lone button stretched to the full
+     screen width reads as a bar rather than an offer to tap. */
+  .empty-state__action {
+    margin: 16px auto 0;
+    max-width: 260px;
   }
   .capacity-badge {
     position: absolute;

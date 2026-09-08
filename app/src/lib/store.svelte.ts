@@ -653,6 +653,19 @@ class PlannerStore {
     const active = this.activeDate;
     return this.events.filter((e) => !e.linked && this.toLocalDateStr(e.start) === active);
   }
+  /// Would Triage actually render a card if `date` were the active day, as
+  /// things stand right now? True when the current focus task is on it (the
+  /// task card) or an unlinked event of that day is still pending (the event
+  /// gate ahead of it) — i.e. the two things Triage checks itself. Used by
+  /// commitPlanLocally to decide whether keeping the user on the day they
+  /// were triaging leaves them looking at anything at all. Backlog tasks
+  /// have no due date and Triage suppresses the event gate there, so no date
+  /// qualifies while reviewing the backlog.
+  private dayStillShowsSomething(date: string): boolean {
+    if (this.reviewingBacklog) return false;
+    if (this.queueTasks[this.focusIndex]?.dueOn === date) return true;
+    return this.events.some((e) => !e.linked && this.toLocalDateStr(e.start) === date);
+  }
   /// Shared by queueLabel, Triage's date-nav header and its Up Next
   /// day-section headers — same "which named bucket (or Yesterday, or a
   /// formatted date) does this date fall under" logic everywhere, no
@@ -1600,6 +1613,16 @@ class PlannerStore {
   selectFocus(id: string) {
     this.pinnedEventId = null;
     this.focusIndex = Math.max(0, this.queueTasks.findIndex((t) => t.id === id));
+  }
+  /// The Triage empty state's way back into the queue: re-points the screen
+  /// at the focus task's own day (the focusIndex setter's follow-along does
+  /// it, the clamp being a no-op the rest of the time), so a day with
+  /// nothing left to show isn't a dead end whose only exit is guessing with
+  /// the date-nav arrows. commitPlanLocally no longer strands anyone there
+  /// on its own, but stepping onto an empty day with the arrows still can.
+  resumeTriage() {
+    this.pinnedEventId = null;
+    this.focusIndex = Math.min(this.focusIndex, Math.max(0, this.queueTasks.length - 1));
   }
 
   /// Re-points focus at the same task by id after a background sync
@@ -2840,11 +2863,26 @@ class PlannerStore {
     // pinning activeDate back here is enough to keep the user on today
     // (showing whatever's left, or that empty state if nothing is) rather
     // than jumping to wherever the just-moved task (or its neighbors) live.
+    //
+    // Only while that day still has something to *show*, though: pinning
+    // unconditionally is what stranded the queue on a dead-end "Nothing due
+    // <day>" screen after moving the day's last remaining task away (with
+    // hundreds still queued behind it, and only the date-nav arrows as a way
+    // out). The condition mirrors exactly what Triage renders — its focus
+    // card needs the task at the new focusIndex to be on that date
+    // ("taskMatchesActiveDate"), and its event gate needs an unlinked event
+    // on it ("activeDayUnlinkedEvents"). Neither means the day is finished,
+    // so drop the pin and let the focusIndex setter's own follow-the-queue
+    // behavior stand: triage continues at the next task instead of stopping.
+    // Note "tasks left on that day" would be the wrong test — tasks skipped
+    // earlier stay in the queue *behind* focus, so a day whose every task was
+    // already traversed still has some, and pinning to it shows that same
+    // dead end (the header's own "0 tasks left to traverse" agrees).
     const activeDateBeforeCommit = this.activeDate;
     this.setTaskDueDateLocally(task.id, dueAtIso);
     if (!this.justPlannedIds.includes(task.id)) this.justPlannedIds = [...this.justPlannedIds, task.id];
     this.focusIndex = Math.min(this.focusIndex, Math.max(0, this.queueTasks.length - 1));
-    this.activeDate = activeDateBeforeCommit;
+    if (this.dayStillShowsSomething(activeDateBeforeCommit)) this.activeDate = activeDateBeforeCommit;
     // A real completion, not a cancel — lands on Triage same as always
     // rather than returnFromPlanLater's "go back to where this detour
     // started" (see openTaskInPlanLater), and clears it so it can't apply
