@@ -238,6 +238,7 @@ class PlannerStore {
   set focusIndex(v: number) {
     this._focusIndex = v;
     this.activeDate = this.queueTasks[v]?.dueOn ?? this.todayDateStr;
+    this.rememberPosition();
   }
 
   /// Tasks just committed (planned/moved/split) during this Triage visit —
@@ -639,6 +640,103 @@ class PlannerStore {
     const idx = this.queueTasks.findIndex((t) => t.dueOn === date);
     if (idx >= 0) this.focusIndex = idx;
     this.activeDate = date;
+    this.rememberPosition();
+  }
+
+  // --- where triage was left off ---
+  /// Reopening the app shouldn't start the whole queue over from its oldest
+  /// overdue task when you were halfway through a day's worth of triage
+  /// minutes earlier — a reload, an iOS PWA getting evicted from memory, or
+  /// just closing and coming back. The pair that defines "where you were" is
+  /// exactly what Triage renders from: the focused task and the day on
+  /// screen (which aren't always the same day — see jumpToDate), so both are
+  /// stored, and both get restored together.
+  ///
+  /// Deliberately same-day only: a position from yesterday describes a day's
+  /// planning that's over, and restoring it would open the app looking at a
+  /// past date instead of what's actually due now. `savedOn` is the user's
+  /// own timezone's date (todayDateStr), not the device's, matching every
+  /// other "which day is it" decision in here.
+  ///
+  /// localStorage rather than the account (unlike settings): this is about
+  /// one device's in-progress session, and syncing it would have a phone
+  /// yank the laptop's queue to some other day mid-triage.
+  private static readonly POSITION_KEY = 'triagePosition';
+  /// Set at boot from storage, applied as soon as a task batch contains the
+  /// task it names, then cleared — see applyPendingRestore for why it can
+  /// take more than one batch.
+  private pendingRestore: { date: string; focusId: string | null } | null = null;
+  /// True only while a streamed task batch is being applied — see
+  /// rememberPosition, which distinguishes those writes from the user's own.
+  private applyingBatch = false;
+  private rememberPosition() {
+    // The backlog is a mode, not a day (its tasks have no due date at all),
+    // so leave whatever date-based position was remembered before entering
+    // it intact — coming back to the app lands on the day being triaged,
+    // not in the middle of a backlog review.
+    if (this.reviewingBacklog) return;
+    // Boot's own focus writes (the index-0 default, a sync's resyncFocus,
+    // the restore itself) aren't the user going anywhere — they must
+    // neither overwrite the stored position nor count as the user having
+    // moved, below.
+    if (this.applyingBatch) return;
+    // A user who started triaging while the rest of the queue was still
+    // streaming in has already answered the question "where should this
+    // session resume" — dropping the pending restore here stops a later
+    // batch from yanking them back to where the *last* session was.
+    this.pendingRestore = null;
+    if (this.queueTasks.length === 0) return;
+    try {
+      localStorage.setItem(
+        PlannerStore.POSITION_KEY,
+        JSON.stringify({ savedOn: this.todayDateStr, date: this.activeDate, focusId: this.queueTasks[this._focusIndex]?.id ?? null }),
+      );
+    } catch {
+      // Storage full or blocked (private browsing) — losing the position is
+      // a worse next launch, not a broken one.
+    }
+  }
+  /// Reads the stored position into pendingRestore, for bootRefreshTasks to
+  /// call *before* the first batch lands (that batch's own `focusIndex = 0`
+  /// would otherwise overwrite what's stored through rememberPosition).
+  private loadStoredPosition() {
+    this.pendingRestore = null;
+    let raw: string | null = null;
+    try {
+      raw = localStorage.getItem(PlannerStore.POSITION_KEY);
+    } catch {
+      return;
+    }
+    if (!raw) return;
+    try {
+      const p = JSON.parse(raw) as { savedOn?: unknown; date?: unknown; focusId?: unknown };
+      if (typeof p.date !== 'string' || p.savedOn !== this.todayDateStr) return;
+      this.pendingRestore = { date: p.date, focusId: typeof p.focusId === 'string' ? p.focusId : null };
+    } catch {
+      // Corrupt entry — just start from the top of the queue.
+    }
+  }
+  /// Puts focus and the visible day back where they were, once the streamed
+  /// boot batches actually contain the task in question. The early batches
+  /// are a best-effort partial queue (see applyTaskBatch), so "not found
+  /// yet" isn't the same as "gone" — keep waiting until the final batch,
+  /// and only then fall back: to any task still on that day, or, if that
+  /// day is empty too (everything on it was completed elsewhere since),
+  /// to the top of the queue like any other fresh start.
+  private applyPendingRestore(final: boolean): boolean {
+    const p = this.pendingRestore;
+    if (!p) return false;
+    const byId = p.focusId ? this.queueTasks.findIndex((t) => t.id === p.focusId) : -1;
+    if (byId === -1 && !final) return false;
+    this.pendingRestore = null;
+    const idx = byId !== -1 ? byId : this.queueTasks.findIndex((t) => t.dueOn === p.date);
+    if (idx === -1) return false;
+    this.focusIndex = idx;
+    // focusIndex's own follow-along just set activeDate to that task's due
+    // date; the day that was actually on screen wins, since the two can
+    // legitimately differ (a date-nav arrow onto a day with no task).
+    this.activeDate = p.date;
+    return true;
   }
   /// The active day's calendar events that haven't been linked to a task
   /// (or added as one) yet — these gate the Triage focus card ahead of any
@@ -1279,6 +1377,10 @@ class PlannerStore {
       return;
     }
     this.enteredTriageThisBoot = false;
+    // Before the first batch: applyTaskBatch's own `focusIndex = 0` writes
+    // through rememberPosition, so reading what to restore has to happen
+    // ahead of it (see loadStoredPosition).
+    this.loadStoredPosition();
     this.bootStatus = 'Connecting to Asana…';
     this.loadingTasksCount = 0;
     // Both sides of this ratio have to count the same thing. They didn't:
@@ -1316,7 +1418,15 @@ class PlannerStore {
   /// may be mid-decision on it — and only re-sorts the tail the user
   /// hasn't reached yet, so the queue never visibly reshuffles a task out
   /// from under them; it just gets more complete/correct further ahead.
-  private applyTaskBatch(data: { tasks: Task[]; tasksWithoutDueDate: Task[]; projects: Project[] }) {
+  private applyTaskBatch(data: { tasks: Task[]; tasksWithoutDueDate: Task[]; projects: Project[] }, final = false) {
+    this.applyingBatch = true;
+    try {
+      this.applyTaskBatchInner(data, final);
+    } finally {
+      this.applyingBatch = false;
+    }
+  }
+  private applyTaskBatchInner(data: { tasks: Task[]; tasksWithoutDueDate: Task[]; projects: Project[] }, final: boolean) {
     const focusId = this.focusTaskRaw?.id ?? null;
     this.tasks = data.tasks;
     this.tasksWithoutDueDate = data.tasksWithoutDueDate;
@@ -1327,8 +1437,16 @@ class PlannerStore {
       this.enteredTriageThisBoot = true;
       this.focusIndex = 0;
       this.screen = 'triage';
+      // Where the last session left off, if that was earlier today — takes
+      // over from the index-0 default above the moment the batch it names
+      // has arrived, which can be this one or a later one.
+      this.applyPendingRestore(final);
       return;
     }
+    // Restoring takes precedence over holding the current card steady: what
+    // resyncFocus is protecting is a card the *user* is looking at
+    // mid-decision, and until the restore lands nobody has chosen this one.
+    if (this.applyPendingRestore(final)) return;
     this.resyncFocus(focusId);
   }
 
@@ -1403,7 +1521,7 @@ class PlannerStore {
       es.addEventListener('done', (e) => {
         settle(() => {
           try {
-            this.applyTaskBatch(JSON.parse((e as MessageEvent).data));
+            this.applyTaskBatch(JSON.parse((e as MessageEvent).data), true);
             resolve();
           } catch (err) {
             reject(err as Error);
