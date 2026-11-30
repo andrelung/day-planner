@@ -79,9 +79,12 @@
   const restTasks = $derived(hasFocusTask ? planner.queueTasks : []);
   // Calendar events from the active day onward — merged into restItems
   // below alongside restTasks, so a fixed-time meeting shows in "Up next"
-  // too, not just tasks. Excludes currentEvent since that one's already
-  // shown prominently above as the gating focus card.
-  const restEvents = $derived(hasFocusTask ? planner.queueEventsFrom(currentEvent?.id ?? null) : []);
+  // too, not just tasks. currentEvent is deliberately *included* and
+  // marked as the current row (see eventIsCurrent): leaving it out while
+  // the focus task kept the current-row highlight meant the list pointed
+  // at one entry while the card below showed another that appeared
+  // nowhere in the list at all.
+  const restEvents = $derived(hasFocusTask ? planner.queueEventsFrom(null) : []);
   // The header count is still "how many are ahead", not the full list's
   // length now that past tasks are included in it too — showing the total
   // there would read as "N tasks left" when most of them are already done.
@@ -334,7 +337,8 @@
             <div class="day-divider">{item.label}</div>
           {:else if item.kind === 'event'}
             {@const ev = item.event}
-            <div class="up-next-row">
+            {@const isCurrent = currentEvent?.id === ev.id}
+            <div class="up-next-row" class:up-next-row--current={isCurrent} use:scrollIntoViewWhenCurrent={isCurrent}>
               <div
                 class="up-next-row__main"
                 role="button"
@@ -351,7 +355,9 @@
             </div>
           {:else}
             {@const t = item.task}
-            {@const isCurrent = item.index === planner.focusIndex}
+            <!-- While an event card gates the day, that event is the
+                 current row, not the focus task waiting behind it. -->
+            {@const isCurrent = !currentEvent && item.index === planner.focusIndex}
             <div class="up-next-row" class:up-next-row--current={isCurrent} use:scrollIntoViewWhenCurrent={isCurrent}>
               <div
                 class="up-next-row__main"
@@ -486,7 +492,7 @@
               {currentEvent.linked ? 'Change linked task' : 'Link existing task'}
             </Button>
           </div>
-          <div class="focus-card__actions focus-card__actions--ghost">
+          <div class="focus-card__actions focus-card__actions--ghost focus-card__actions--badge-room">
             <Button variant="ghost" size="sm" fullWidth onclick={() => planner.ignoreEvent(currentEvent.id)}>
               {currentEvent.linked ? 'Unlink and ignore this event' : 'Ignore this event'}
             </Button>
@@ -647,7 +653,12 @@
   {/if}
 
   {#if showCapacityBadge}
-    <button class="capacity-badge" style="background:{planner.todayBadgeBg};" onclick={() => planner.openOverview()}>
+    <button
+      class="capacity-badge"
+      class:capacity-badge--event={!!currentEvent && !eventPanelOpen}
+      style="background:{planner.todayBadgeBg};"
+      onclick={() => planner.openOverview()}
+    >
       {#if planner.workloadLoading}
         <div class="capacity-badge__spinner"></div>
       {:else}
@@ -1258,6 +1269,24 @@
     line-height: 1.1;
     border: none;
     transition: background-color var(--duration-base) var(--ease-standard);
+  }
+  /* The event card's primary row (Create task / Link existing task) sits
+     exactly where the default bottom:90px puts the badge, so it covered
+     "Link existing task". Instead it drops into the ghost row's height,
+     next to a narrowed "Ignore this event" (see
+     .focus-card__actions--badge-room). From the screen's bottom edge:
+     focus-wrap padding 16 + card border 1 + card padding 24 = 41 to the
+     ghost row's bottom; it is 36 tall (Button sm), so centering the 56px
+     badge on it gives bottom 41 + 18 - 28 = 31, top 87 — which is exactly
+     where the primary row starts (77 + gap 12 - margin 2), so no overlap. */
+  .capacity-badge--event {
+    bottom: 31px;
+  }
+  /* Badge spans 20–76px from the screen's right edge; the card's content
+     ends 45px from it (wrap 20 + border 1 + padding 24), so 39px plus an
+     8px gap keeps "Ignore this event" clear of it. */
+  .focus-card__actions--badge-room {
+    padding-right: 47px;
   }
   .capacity-badge__spinner {
     width: 20px;
