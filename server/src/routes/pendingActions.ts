@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { prisma } from '../lib/prisma.js';
 import { requireAuth } from '../lib/auth.js';
-import { processQueue } from '../lib/pendingActionQueue.js';
+import { runQueue } from '../lib/pendingActionQueue.js';
 
 export const pendingActionsRouter = Router();
 pendingActionsRouter.use(requireAuth);
@@ -37,7 +37,7 @@ pendingActionsRouter.post('/:id/retry', async (req, res) => {
     return;
   }
   await prisma.pendingAction.update({ where: { id: row.id }, data: { status: 'PENDING', attempts: 0, lastError: null, nextAttemptAt: new Date() } });
-  void processQueue();
+  runQueue();
   res.status(204).end();
 });
 

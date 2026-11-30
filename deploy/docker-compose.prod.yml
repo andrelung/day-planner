@@ -52,7 +52,7 @@ services:
       - '${PORT:-3000}:${PORT:-3000}'
     volumes:
       # Deliberately a dedicated ./logs subdirectory, NOT the stack directory
-      # itself — the app only ever writes the four log files below, while the
+      # itself — the app only ever writes the log files below, while the
       # stack directory also holds .env (OAuth client secrets, the token
       # encryption key, the session signing secret). Mounting the whole
       # directory would put all of that inside the container's filesystem for
@@ -83,6 +83,7 @@ services:
       MATCH_LOG_PATH: /host-root/match-log.xlsx
       TASK_LOAD_LOG_PATH: /host-root/task-load-log.jsonl
       ANOMALY_LOG_PATH: /host-root/anomaly-log.jsonl
+      SERVER_LOG_PATH: /host-root/server-log.jsonl
       TZ: ${TZ:-UTC}
       NODE_ENV: production
 

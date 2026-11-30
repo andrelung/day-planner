@@ -1,6 +1,7 @@
 import { prisma } from './prisma.js';
 import { getValidAccessToken } from './tokens.js';
 import { setTaskDueAt, setTaskHours, type DueUpdate } from '../providers/asana.js';
+import { log, serializeError } from './serverLog.js';
 
 export type ActionPayload =
   | { kind: 'setTaskDueAt'; taskGid: string; due: DueUpdate; timezone: string }
@@ -35,7 +36,7 @@ export async function enqueueAction(userId: string, label: string, payload: Acti
   const row = await prisma.pendingAction.create({
     data: { userId, kind: payload.kind, payload, label },
   });
-  void processQueue();
+  runQueue();
   return row.id;
 }
 
@@ -45,6 +46,34 @@ export async function enqueueAction(userId: string, label: string, payload: Acti
 // function's own periodic timer and its "kick after enqueue" call
 // overlapping with themselves.
 let processing = false;
+
+// Whether the last run failed outside a single action (i.e. the DB itself
+// was unreachable). Used to log one line when that starts and one when it
+// recovers, instead of one line every 10s for as long as the DB is down.
+let queueFailing = false;
+
+/// Fire-and-forget entry point for every caller (the timer, enqueueAction,
+/// the retry route). processQueue's own per-action try/catch only covers
+/// the Asana call — the DB reads/writes around it can still reject (e.g.
+/// Postgres restarting), and an unhandled rejection terminates Node 22.
+/// That was observed in production: every DB blip crashed the whole app.
+/// Here such a failure is logged and the next tick simply tries again.
+export function runQueue(): void {
+  processQueue().then(
+    () => {
+      if (queueFailing) {
+        queueFailing = false;
+        log.info('pendingActionQueue: recovered');
+      }
+    },
+    (err) => {
+      if (!queueFailing) {
+        queueFailing = true;
+        log.error('pendingActionQueue: run failed, will retry on next tick', { error: serializeError(err) });
+      }
+    },
+  );
+}
 
 export async function processQueue(): Promise<void> {
   if (processing) return;
@@ -81,5 +110,5 @@ export async function processQueue(): Promise<void> {
 /// from before a server restart — enqueueAction's "kick" handles the
 /// common case, this is the fallback.
 export function startPendingActionWorker(): void {
-  setInterval(() => void processQueue(), 10_000);
+  setInterval(runQueue, 10_000);
 }

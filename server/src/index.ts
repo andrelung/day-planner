@@ -17,6 +17,21 @@ import { ProviderNotConfiguredError } from './providers/asana.js';
 import { ProviderNotConnectedError } from './lib/tokens.js';
 import { ProviderApiError } from './lib/providerApiError.js';
 import { startPendingActionWorker } from './lib/pendingActionQueue.js';
+import { log, serializeError } from './lib/serverLog.js';
+
+// Anything that still slips through as an unhandled rejection or exception
+// is recorded in the server log before the process exits, so the cause of a
+// restart is still on disk after Docker has restarted the container. The
+// exit itself is kept deliberately: after an unknown failure the process
+// state can't be trusted, and `restart: unless-stopped` brings it back.
+process.on('unhandledRejection', (reason) => {
+  log.error('unhandledRejection, exiting', { error: serializeError(reason) });
+  process.exit(1);
+});
+process.on('uncaughtException', (err) => {
+  log.error('uncaughtException, exiting', { error: serializeError(err) });
+  process.exit(1);
+});
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -27,6 +42,37 @@ app.use(cookieParser());
 app.use(attachSession);
 
 app.get('/healthz', (_req, res) => res.status(200).send('ok'));
+
+// One log line per API/auth request once it ends. Static assets, /healthz
+// and the /api/version poll are left out — they'd be most of the volume
+// and say nothing about how the app is being used. Only the path is
+// logged, never the query string: OAuth callbacks carry the authorization
+// code there. `close` covers the SSE task stream and aborted requests,
+// which never emit `finish`.
+app.use((req, res, next) => {
+  const urlPath = req.originalUrl.split('?')[0];
+  if (!(urlPath.startsWith('/api/') || urlPath.startsWith('/auth/')) || urlPath === '/api/version') {
+    next();
+    return;
+  }
+  const start = process.hrtime.bigint();
+  let logged = false;
+  const done = () => {
+    if (logged) return;
+    logged = true;
+    log.info('request', {
+      method: req.method,
+      path: urlPath,
+      status: res.statusCode,
+      durationMs: Math.round(Number(process.hrtime.bigint() - start) / 1e6),
+      userId: req.userId,
+      aborted: !res.writableFinished || undefined,
+    });
+  };
+  res.on('finish', done);
+  res.on('close', done);
+  next();
+});
 
 // Every /api/* response is a live read (tasks, calendar, workload, ...) that
 // must reflect what actually changed server-side since the last call — none
@@ -69,7 +115,8 @@ app.get(/^(?!\/api|\/auth|\/healthz).*/, (_req, res) => {
   res.sendFile(path.join(clientDist, 'index.html'));
 });
 
-app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  const where = { method: req.method, path: req.originalUrl.split('?')[0], userId: req.userId };
   if (err instanceof ProviderNotConnectedError) {
     res.status(409).json({ error: err.message });
     return;
@@ -82,11 +129,11 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
   // 500. The full response body is still logged here; only the readable
   // part reaches the client (see ProviderApiError.userMessage).
   if (err instanceof ProviderApiError) {
-    console.error(err.message);
+    log.warn('provider API error', { ...where, status: err.httpStatus, error: err.message });
     res.status(err.httpStatus).json({ error: err.userMessage });
     return;
   }
-  console.error(err);
+  log.error('unhandled route error', { ...where, error: serializeError(err) });
   res.status(500).json({ error: 'Internal server error' });
 });
 
@@ -102,8 +149,8 @@ startPendingActionWorker();
 // on its own, exactly as it would have without this.
 prisma
   .$connect()
-  .catch((err) => console.error('Prisma eager connect failed (will retry lazily per-query):', err));
+  .catch((err) => log.warn('Prisma eager connect failed (will retry lazily per-query)', { error: serializeError(err) }));
 
 app.listen(env.PORT, () => {
-  console.log(`day-planner server listening on :${env.PORT}`);
+  log.info('day-planner server listening', { port: env.PORT, commit: env.GIT_COMMIT, dirty: env.GIT_DIRTY, buildId: env.BUILD_ID });
 });

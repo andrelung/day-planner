@@ -40,6 +40,10 @@ export const env = {
   // Where the general "a defensive guard fired" anomaly log lives — same
   // idea and fallback behavior as CHANGE_LOG_PATH above. See anomalyLog.ts.
   ANOMALY_LOG_PATH: process.env.ANOMALY_LOG_PATH || null,
+  // Where the server's own operational log (requests, errors, startup)
+  // lives — same idea and fallback behavior as CHANGE_LOG_PATH above. See
+  // serverLog.ts.
+  SERVER_LOG_PATH: process.env.SERVER_LOG_PATH || null,
   // Sets this process's system timezone (Node/ICU respect TZ natively —
   // fixes "Today"/"Tomorrow" day-bucketing to use this zone's day boundary
   // instead of the container's default UTC) and seeds the default for a

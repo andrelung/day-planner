@@ -179,7 +179,7 @@ Timestamps and due dates are rendered in the timezone set in Settings → Timezo
 
 It's gitignored — open it in Excel/Numbers/Google Sheets locally. If it's open in Excel while the app writes to it, that write is logged to the server console and dropped (the real Asana action still succeeds either way).
 
-Three other files are written to the same directory, all gitignored and all safe to delete at any time:
+Four other files are written to the same directory, all gitignored and all safe to delete at any time:
 
 | File | What it holds |
 |---|---|
@@ -187,7 +187,11 @@ Three other files are written to the same directory, all gitignored and all safe
 | `task-load-log.jsonl` | One line per task-load failure, tagged `boot` or `refresh`. The first thing to check when someone reports the app not loading. |
 | `anomaly-log.jsonl` | One line per detected internal inconsistency (a stale/duplicate action, a focused task vanishing from a sync). Mostly useful for diagnosing the iOS stuck-frame class of bug above, which is hard to reproduce on demand. |
 
-Both `.jsonl` files are plain JSON-lines — `tail` them directly. They're written to a mounted volume, so they survive container rebuilds.
+| `server-log.jsonl` | The server's own operational log: startup (with commit/build id), one line per `/api`/`/auth` request (method, path without query string, status, duration, user id), provider API errors, unhandled route errors, background-queue failures/recoveries, and the cause of any crash before the process exits. The same lines also go to stdout, so `docker logs` shows them too — but unlike `docker logs`, this file survives the stack being recreated. Rotated at 10 MB, keeping `server-log.jsonl.1` … `.5`. |
+
+All `.jsonl` files are plain JSON-lines — `tail` them directly (e.g. `tail -f logs/server-log.jsonl | jq .` in production). They're written to a mounted volume, so they survive container rebuilds.
+
+Existing production stacks need `SERVER_LOG_PATH: /host-root/server-log.jsonl` added to the app's `environment:` (as in `deploy/docker-compose.prod.yml`); without it the file is written inside the container, where it's lost on recreate.
 
 ## Manually testing the full app
 
