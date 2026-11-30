@@ -287,6 +287,11 @@
   // where the arrows cycle a plain task list instead.
   const navDisabled = $derived(planner.reviewingBacklog && planner.queueTasks.length <= 1);
   const showCapacityBadge = $derived(hasFocusTask || !!currentEvent);
+  // Either card's action rows are on screen — the badge then drops into
+  // the ghost row (see .capacity-badge--in-card) instead of covering the
+  // primary row's right-hand button.
+  const showTaskCard = $derived(!currentEvent && hasFocusTask && !!focusRaw && taskMatchesActiveDate);
+  const badgeInCard = $derived((!!currentEvent && !eventPanelOpen) || showTaskCard);
 </script>
 
 <div class="screen">
@@ -499,8 +504,9 @@
           </div>
         {/if}
       </div>
+      {#if badgeInCard}{@render capacityBadge(true)}{/if}
     </div>
-  {:else if hasFocusTask && focusRaw && taskMatchesActiveDate}
+  {:else if showTaskCard && focusRaw}
     <div class="focus-wrap" class:focus-wrap--lifted={planner.upNextCollapsed}>
       <div class="reveal reveal--later" style="opacity:{planLaterRevealOpacity};">
         <div class="reveal__label">Plan later</div>
@@ -623,13 +629,15 @@
             <Button variant="primary" size="md" fullWidth onclick={() => planner.openPlanTodayOrDate()}>{planner.planTodayButtonLabel}</Button>
             <Button variant="secondary" size="md" fullWidth onclick={() => planner.openPlanLater()}>Plan later</Button>
           </div>
-          <div class="focus-card__actions focus-card__actions--ghost">
+          <div class="focus-card__actions focus-card__actions--ghost focus-card__actions--badge-room">
             <Button variant="ghost" size="sm" fullWidth onclick={() => planner.startBreak()}>Split</Button>
             <Button variant="ghost" size="sm" fullWidth onclick={() => planner.skipTask()}>Skip</Button>
             <Button variant="ghost" size="sm" fullWidth onclick={() => planner.onBacklogButtonClick()}>Backlog</Button>
           </div>
         </div>
       </div>
+      <!-- Outside the drag wrapper, so it stays put while the card is swiped. -->
+      {#if badgeInCard}{@render capacityBadge(true)}{/if}
     </div>
   {:else if hasFocusTask}
     <div class="empty-state">
@@ -652,10 +660,10 @@
     </div>
   {/if}
 
-  {#if showCapacityBadge}
+  {#snippet capacityBadge(inCard: boolean)}
     <button
       class="capacity-badge"
-      class:capacity-badge--event={!!currentEvent && !eventPanelOpen}
+      class:capacity-badge--in-card={inCard}
       style="background:{planner.todayBadgeBg};"
       onclick={() => planner.openOverview()}
     >
@@ -665,6 +673,10 @@
         {planner.todayBadgeLabel}
       {/if}
     </button>
+  {/snippet}
+
+  {#if showCapacityBadge && !badgeInCard}
+    {@render capacityBadge(false)}
   {/if}
 </div>
 
@@ -1270,21 +1282,24 @@
     border: none;
     transition: background-color var(--duration-base) var(--ease-standard);
   }
-  /* The event card's primary row (Create task / Link existing task) sits
-     exactly where the default bottom:90px puts the badge, so it covered
-     "Link existing task". Instead it drops into the ghost row's height,
-     next to a narrowed "Ignore this event" (see
-     .focus-card__actions--badge-room). From the screen's bottom edge:
-     focus-wrap padding 16 + card border 1 + card padding 24 = 41 to the
+  /* Both cards' primary rows (Plan today / Plan later, Create task / Link
+     existing task) sit exactly where the default bottom:90px puts the
+     badge, so it covered the right-hand button. With a card's action rows
+     on screen the badge is rendered inside that card's .focus-wrap
+     instead, positioned against it — so it follows the card wherever it
+     sits (including .focus-wrap--lifted, which moves the wrap with a
+     margin) rather than against the screen's bottom edge. From the wrap's
+     bottom edge: padding 16 + card border 1 + card padding 24 = 41 to the
      ghost row's bottom; it is 36 tall (Button sm), so centering the 56px
-     badge on it gives bottom 41 + 18 - 28 = 31, top 87 — which is exactly
-     where the primary row starts (77 + gap 12 - margin 2), so no overlap. */
-  .capacity-badge--event {
+     badge on it gives bottom 41 + 18 - 28 = 31, top 87 — exactly where the
+     primary row starts (77 + gap 12 - margin 2), so no overlap. */
+  .capacity-badge--in-card {
     bottom: 31px;
+    z-index: 1;
   }
-  /* Badge spans 20–76px from the screen's right edge; the card's content
+  /* Badge spans 20–76px from the wrap's right edge; the card's content
      ends 45px from it (wrap 20 + border 1 + padding 24), so 39px plus an
-     8px gap keeps "Ignore this event" clear of it. */
+     8px gap keeps the ghost buttons clear of it. */
   .focus-card__actions--badge-room {
     padding-right: 47px;
   }
